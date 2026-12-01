@@ -458,5 +458,38 @@ class JoeBroCLITests(unittest.TestCase):
         self.assertEqual(parsed["learned"], ["Use pytest for unit tests."])
 
 
+    def test_stop_nudge_is_off_by_default_and_opt_in_via_env(self):
+        self.link()
+        d = self.repo()
+        for i in range(4):
+            self.run_cli("report", "claude", stdin=json.dumps({
+                "hook_event_name": "PreToolUse", "session_id": "nudge_off_1", "cwd": d,
+                "tool_name": "Edit", "tool_input": {"file_path": f"/w/proj/f{i}.py"}
+            }))
+        r_off = self.run_cli("report", "claude", stdin=json.dumps({"hook_event_name": "Stop", "session_id": "nudge_off_1", "cwd": d}))
+        self.assertEqual(r_off.stdout, "")
+
+        for i in range(4):
+            self.run_cli("report", "claude", env={"JOEBRO_MEMORY_NUDGE": "1"}, stdin=json.dumps({
+                "hook_event_name": "PreToolUse", "session_id": "nudge_on_1", "cwd": d,
+                "tool_name": "Edit", "tool_input": {"file_path": f"/w/proj/f{i}.py"}
+            }))
+        r_on = self.run_cli("report", "claude", env={"JOEBRO_MEMORY_NUDGE": "1"}, stdin=json.dumps({"hook_event_name": "Stop", "session_id": "nudge_on_1", "cwd": d}))
+        self.assertEqual(json.loads(r_on.stdout)["decision"], "block")
+        self.assertIn("memory_remember", json.loads(r_on.stdout)["reason"])
+
+    def test_mcp_wait_does_not_block_other_mcp_calls(self):
+        self.link()
+        # Start a 5s wait on running agent code:mac:claude:s1 followed immediately by coding_agents_list.
+        # coding_agents_list (id=2) must answer BEFORE coding_agent_wait (id=1) times out!
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "coding_agent_wait", "arguments": {"id": "code:mac:claude:s1", "timeout_s": 5}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "coding_agents_list", "arguments": {}}},
+        ]
+        r = self.run_cli("mcp", stdin="\n".join(json.dumps(x) for x in reqs) + "\n")
+        out = [json.loads(l) for l in r.stdout.splitlines()]
+        self.assertEqual([o["id"] for o in out], [2, 1])
+
+
 if __name__ == "__main__":
     unittest.main()

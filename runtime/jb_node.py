@@ -96,7 +96,8 @@ def run_task(cfg, host, task, claim, stop=None):
         if not prep.get("reused"):
             rep.update(base_branch=prep["base_branch"], base_commit=prep["base_commit"])
         base = rep.get("base_commit") or task.get("base_commit")
-        argv = worker.agent_argv(agent, claim["prompt"], task.get("model") or "", task.get("budget_usd") or 0, commands, task.get("resume_id") or "")
+        argv = worker.agent_argv(agent, claim["prompt"], task.get("model") or "", task.get("budget_usd") or 0, commands,
+                                 task.get("resume_id") or "", task.get("permission") or "")
         env = dict(worker.no_push_env(), JOEBRO_NIGHT_TASK=tid)
         run = worker.run_agent_tmux("jb-" + tid[3:], argv, prep["worktree"], task.get("max_minutes") or 60, env, stop,
                                     log_path=os.path.join(shot_dir, "agent.log"))
@@ -185,7 +186,7 @@ def run_headless(host, task, agent, commands):
     prompt = task.get("prompt") or ("Continue where you left off." if task.get("resume_id") else "")
     if not prompt:
         return {"node": host, "status": "failed", "error": "Give it a first message (or install tmux on %s to open it interactively)" % host}
-    argv = worker.agent_argv(agent, prompt, task.get("model") or "", 0, commands, task.get("resume_id") or "")
+    argv = worker.agent_argv(agent, prompt, task.get("model") or "", 0, commands, task.get("resume_id") or "", task.get("permission") or "")
     logdir = os.path.join(os.path.expanduser("~"), ".local", "state", "joebro-agents")
     os.makedirs(logdir, exist_ok=True)
     logf = os.path.join(logdir, task["id"] + ".log")

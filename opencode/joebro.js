@@ -14,6 +14,13 @@ export const JoeBro = async ({ directory, client }) => {
   // model used for subsequent JoeBro prompts in this session.
   const pulling = new Set()
   const sessionModel = new Map()
+  const lastIdleAt = new Map()
+  const shouldEmitIdle = (sid) => {
+    const now = Date.now()
+    if (now - (lastIdleAt.get(sid) || 0) < 800) return false
+    lastIdleAt.set(sid, now)
+    return true
+  }
   const deliver = (sid) => {
     if (pulling.has(sid)) return
     pulling.add(sid)
@@ -96,16 +103,18 @@ export const JoeBro = async ({ directory, client }) => {
           }
           return send({ event: "start", session_id: sid, name: clip(p.info?.title, 80) })
         case "session.idle":
+          if (!shouldEmitIdle(sid)) return
           if (parents.has(sid)) return send({ event: "subagent_stop", session_id: sid })   // the child's own idle closes it
           deliver(sid); return send({ event: "stop", session_id: sid })
         case "session.status":
           if (p.status?.type === "idle") {
+            if (!shouldEmitIdle(sid)) return
             if (parents.has(sid)) return send({ event: "subagent_stop", session_id: sid })
             deliver(sid); return send({ event: "stop", session_id: sid })
           }
           return
         case "session.error": return send({ event: parents.has(sid) ? "subagent_stop" : "stop", session_id: sid, text: "error" })
-        case "session.deleted": { const sub = parents.has(sid); const r = send({ event: sub ? "subagent_stop" : "end", session_id: sid }); parents.delete(sid); return r }
+        case "session.deleted": { const sub = parents.has(sid); const r = send({ event: sub ? "subagent_stop" : "end", session_id: sid }); parents.delete(sid); lastIdleAt.delete(sid); return r }
         case "permission.asked":
         case "permission.updated": return send({ event: "waiting", session_id: sid, text: clip(p.title ?? p.type ?? "needs approval", 160) })
         case "question.asked": {   // its question tool: the apps show the menu read off the terminal

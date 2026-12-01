@@ -30,12 +30,13 @@ import shutil
 import socket
 import stat
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HOME = os.path.expanduser("~")
 CONFIG = os.path.join(HOME, ".config", "joebro", "agents.json")
 LEGACY_CONFIG = os.path.join(HOME, ".config", "joebro", "agent-report.json")
@@ -425,6 +426,14 @@ def _agy_parent(sid, data=None):
     local conversation_summaries.db (read-only), or ('', '', '') for a root conversation."""
     if not sid:
         return "", "", ""
+    cpath = _nudge_path(sid)
+    try:
+        st = json.load(open(cpath))
+        cached = st.get("agy_parent")
+        if isinstance(cached, list) and len(cached) == 3:
+            return str(cached[0]), str(cached[1]), str(cached[2])
+    except Exception:
+        st = None
     db = os.path.join(_agy_app_dir(data), "conversation_summaries.db")
     if not os.path.isfile(db):
         return "", "", ""
@@ -435,8 +444,16 @@ def _agy_parent(sid, data=None):
             row = con.execute(
                 "SELECT parent_conversation_id, agent_name, title FROM conversation_summaries WHERE conversation_id=?",
                 (sid,)).fetchone()
-            if row and row[0]:
-                return str(row[0]), str(row[1] or ""), str(row[2] or "")
+            if row is not None:
+                res = (str(row[0] or ""), str(row[1] or ""), str(row[2] or ""))
+                try:
+                    d = st if isinstance(st, dict) else {"work": 0, "saved": False, "nudged": False}
+                    d["agy_parent"] = list(res)
+                    with open(cpath, "w") as f:
+                        json.dump(d, f)
+                except Exception:
+                    pass
+                return res
         finally:
             con.close()
     except Exception:
@@ -512,8 +529,6 @@ def normalise(source, data):
             said = said_since(source, data, out["session_id"])
             if said:
                 out["said"] = clip(said, 4000)      # what the agent wrote before this tool call, shown as its reply
-            else:
-                out["_recheck"] = (codex_rollout(data) if source == "codex" else data.get("transcript_path")) or ""   # text often lands in the transcript just after this hook
         elif ev == "tool_done":
             said = said_since(source, data, out["session_id"])
             if said:
@@ -576,8 +591,6 @@ def normalise(source, data):
             said = said_since("agy", data, sid)
             if said:
                 out["said"] = clip(said, 4000)
-            elif tpath and not is_sub:
-                out["_recheck"] = tpath
             return out
         if name == "PostToolUse":
             out["event"] = "tool_done"
@@ -606,13 +619,45 @@ def normalise(source, data):
     return None
 
 
-def pull(cfg, host, source, sid, via):
+def _is_loopback_url(url):
+    try:
+        h = (urllib.parse.urlparse(str(url or "")).hostname or "").lower()
+        return h in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def _prune_cache(sid=""):
+    base = os.path.expanduser("~/.cache/joebro-agents")
+    if sid:
+        mark = os.path.join(base, "said-" + re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:80])
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+    cutoff = time.time() - 7 * 86400
+    for sub in (base, os.path.join(base, "sessions")):
+        try:
+            for name in os.listdir(sub):
+                if sub == base and not name.startswith("said-"):
+                    continue
+                p = os.path.join(sub, name)
+                try:
+                    if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                        os.remove(p)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+
+def pull(cfg, host, source, sid, via, timeout=1.5):
     """Queued instructions for this agent (fast; never holds a turn for long)."""
     qs = urllib.parse.urlencode({"host": host, "source": source, "session_id": sid, "via": via})
     try:
         req = urllib.request.Request(cfg["url"] + "/api/coding-agents/inbox?" + qs,
                                      headers={"Authorization": "Bearer " + cfg["token"]} if cfg["token"] else {})
-        return json.loads(urllib.request.urlopen(req, timeout=1.5).read()).get("messages") or []
+        return json.loads(urllib.request.urlopen(req, timeout=timeout).read()).get("messages") or []
     except Exception:
         return []
 
@@ -638,12 +683,17 @@ def cmd_report(source):
     # Command channel: instructions queued for THIS agent are handed over here.
     # Stop -> Claude/Codex carry on with them (decision:block + reason); Antigravity uses decision:continue + reason.
     # PostToolUse (Claude) / PreInvocation (Antigravity) -> delivered mid-turn within one tool step.
-    deliver = ("stop", "prompt", "tool_done") if source == "claude" else ("stop", "prompt", "pre_invocation") if source == "agy" else ("stop", "prompt")
+    midturn_ok = _is_loopback_url(cfg["url"]) or os.environ.get("JOEBRO_MIDTURN_INBOX", "").lower() in ("1", "true", "on", "yes")
+    deliver = (("stop", "prompt", "tool_done") if (source == "claude" and midturn_ok)
+               else ("stop", "prompt", "pre_invocation") if (source == "agy" and midturn_ok)
+               else ("stop", "prompt"))
     nudge = nudge_track(source, data, ev) if source in ("claude", "codex", "agy") else ""
     handed = False
     if source in ("claude", "codex", "agy") and ev["event"] in deliver and not ev.get("parent_session_id"):
+        pull_timeout = 1.5 if ev["event"] in ("stop", "prompt") else 0.25
         msgs = pull(cfg, cfg["host"], source, ev["session_id"],
-                    {"stop": "stop_hook", "prompt": "prompt_hook"}.get(ev["event"], "tool_hook"))
+                    {"stop": "stop_hook", "prompt": "prompt_hook"}.get(ev["event"], "tool_hook"),
+                    timeout=pull_timeout)
         if msgs:
             handed = True
             text = handover_text(msgs)
@@ -713,18 +763,14 @@ def cmd_report(source):
         devnull = os.open(os.devnull, os.O_RDWR)
         for fd in (0, 1, 2):
             os.dup2(devnull, fd)
+        if devnull > 2:
+            os.close(devnull)
     except (OSError, AttributeError):
         pass
-    recheck = ev.pop("_recheck", "")
+    if ev["event"] in ("start", "end"):
+        _prune_cache(ev["session_id"] if ev["event"] == "end" else "")
     for e in [ev] + [dict(x, source=source, host=cfg["host"], pid=ev["pid"]) for x in also]:
         api("POST", "/api/coding-agents/event", e, timeout=4, cfg=cfg)
-    if recheck:
-        time.sleep(1.5)
-        said = new_codex_text(recheck, ev["session_id"]) if source == "codex" else new_agy_text(recheck, ev["session_id"]) if source == "agy" else new_assistant_text(recheck, ev["session_id"])
-        if said:
-            api("POST", "/api/coding-agents/event", {"event": "tool_done", "session_id": ev["session_id"], "source": source,
-                                                      "host": cfg["host"], "said": clip(said, 4000), "pid": ev["pid"],
-                                                      "cwd": ev.get("cwd", "")}, timeout=4, cfg=cfg)
     os._exit(0)
 
 
@@ -806,10 +852,22 @@ def _nudge_path(session_id):
     return os.path.join(d, re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:120] + ".json")
 
 
+def nudge_on():
+    return os.environ.get("JOEBRO_MEMORY_NUDGE", "").lower() in ("1", "true", "on", "yes")
+
+
 def nudge_track(source, data, ev):
     """Count real work and memory saves for this session. Returns the Stop nudge text or ''."""
     sid = ev.get("session_id") or ""
     if not sid or ev.get("parent_session_id") or not memory_on():
+        return ""
+    if ev["event"] == "end":
+        try:
+            os.remove(_nudge_path(sid))
+        except Exception:
+            pass
+        return ""
+    if not nudge_on():
         return ""
     path = _nudge_path(sid)
     try:
@@ -866,7 +924,7 @@ def t_remember(a):
 
 
 def t_recall(a):
-    d = api("POST", "/api/shared-memory/recall", dict(project_ctx(), query=a.get("query") or "", limit=min(int(a.get("limit") or 5), 10),
+    d = api("POST", "/api/shared-memory/recall", dict(project_ctx(), query=a.get("query") or "", limit=min(int(a.get("limit") or 8), 20),
                                                       include_archived=bool(a.get("include_archived"))))
     return d if d.get("ok") is False else {"facts": [_fact(f) for f in d.get("facts", [])]}
 
@@ -1059,7 +1117,8 @@ def t_detail(a):
 
 
 def t_screen(a):
-    return api("GET", "/api/coding-agents/%s/screen?lines=%d" % (q(a["id"]), int(a.get("lines") or 60)))
+    lines = max(10, min(int(a.get("lines") or 80), 2000))
+    return api("GET", "/api/coding-agents/%s/screen?lines=%d" % (q(a["id"]), lines))
 
 
 def t_send(a):
@@ -1093,8 +1152,8 @@ def t_wait(a):
             return {"id": a["id"], "status": "ended", "detail": "The agent's terminal closed."}
         last = slim(n)
         if n["status"] != "running":
-            return dict(last, detail=n.get("detail", [])[-6:])
-        time.sleep(5)
+            return dict(last, detail=n.get("detail", [])[-25:])
+        time.sleep(min(2.0, max(0.2, deadline - time.time())))
     return dict(last or {}, timed_out=True)
 
 
@@ -1186,7 +1245,7 @@ TOOLS = [
          {"harness": {"type": "string", "enum": ["claude", "codex", "opencode", "agy"]}, "host": S}, read=True, fn=t_list),
     tool("coding_agent_detail", "One agent's recent activity lines (prompts, tool calls, results).", ID, ["id"], read=True, fn=t_detail),
     tool("coding_agent_screen", "Read the agent's live terminal screen (needs terminal control on that computer); falls back to hook activity.",
-         dict(ID, lines={"type": "integer", "minimum": 10, "maximum": 300}), ["id"], read=True, fn=t_screen),
+         dict(ID, lines={"type": "integer", "minimum": 10, "maximum": 2000}), ["id"], read=True, fn=t_screen),
     tool("coding_agent_send", "Give a coding agent an instruction. Idle agents in a controllable terminal get it typed in; otherwise it is queued and the agent's own hook hands it over the moment its turn ends. mode: auto, terminal, queue.",
          dict(ID, text=S, mode={"type": "string", "enum": ["auto", "terminal", "queue"]}, sender=S), ["id", "text"], fn=t_send),
     tool("coding_agent_control", "Press a key in the agent's terminal: approve / deny a permission prompt, interrupt (Esc), force_stop (Ctrl-C), enter, option_1..3, up/down, cycle_mode. Read the screen first.",
@@ -1196,7 +1255,7 @@ TOOLS = [
     tool("coding_agent_wait", "Wait until an agent finishes its turn or needs approval (max 10 min). Returns its final lines.",
          dict(ID, timeout_s={"type": "integer", "minimum": 5, "maximum": 600}), ["id"], read=True, fn=t_wait),
     tool("memory_recall", "Search this project's shared memory (decisions, gotchas, what was tried). Returns a few short facts. Use before guessing how this repo does something.",
-         {"query": S, "limit": {"type": "integer", "minimum": 1, "maximum": 10}, "include_archived": {"type": "boolean"}}, ["query"], read=True, fn=t_recall),
+         {"query": S, "limit": {"type": "integer", "minimum": 1, "maximum": 20}, "include_archived": {"type": "boolean"}}, ["query"], read=True, fn=t_recall),
     tool("memory_remember", "Call this as soon as you learn something durable; don't wait to be asked. Save ONE fact for every future session and every other agent: a decision and why, a gotcha, or something tried that failed. One sentence. Not instructions (those belong in AGENTS.md / CLAUDE.md), progress notes, summaries or secrets.",
          {"text": S, "topic": S,
           "kind": {"type": "string", "enum": ["fact", "decision", "convention", "gotcha", "howto"]},
@@ -1226,7 +1285,27 @@ TOOLS = [
 BY_NAME = {t["name"]: t for t in TOOLS}
 
 
+ASYNC_MCP_TOOLS = {"coding_agent_wait", "coding_agent_launch"}
+
+
 def cmd_mcp():
+    write_lock = threading.Lock()
+    inflight = []
+
+    def emit(obj):
+        with write_lock:
+            sys.stdout.write(json.dumps(obj) + "\n")
+            sys.stdout.flush()
+
+    def run_call(req_id, tool_obj, arguments):
+        try:
+            data = tool_obj["fn"](arguments)
+            result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                      "isError": isinstance(data, dict) and data.get("ok") is False}
+            emit({"jsonrpc": "2.0", "id": req_id, "result": result})
+        except Exception as e:
+            emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(e)}})
+
     for line in sys.stdin:
         try:
             req = json.loads(line)
@@ -1247,17 +1326,23 @@ def cmd_mcp():
                 t = BY_NAME.get(params.get("name"))
                 if not t:
                     raise ValueError("unknown tool")
-                data = t["fn"](params.get("arguments") or {})
-                result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
-                          "isError": isinstance(data, dict) and data.get("ok") is False}
+                args = params.get("arguments") or {}
+                if t["name"] in ASYNC_MCP_TOOLS:
+                    inflight = [th for th in inflight if th.is_alive()]
+                    th = threading.Thread(target=run_call, args=(req["id"], t, args), daemon=True)
+                    th.start()
+                    inflight.append(th)
+                    continue
+                run_call(req["id"], t, args)
+                continue
             else:
                 raise ValueError("method not found")
-            out = {"jsonrpc": "2.0", "id": req["id"], "result": result}
+            emit({"jsonrpc": "2.0", "id": req["id"], "result": result})
         except Exception as e:
-            out = {"jsonrpc": "2.0", "id": req["id"],
-                   "error": {"code": -32601 if str(e) == "method not found" else -32000, "message": str(e)}}
-        sys.stdout.write(json.dumps(out) + "\n")
-        sys.stdout.flush()
+            emit({"jsonrpc": "2.0", "id": req["id"],
+                  "error": {"code": -32601 if str(e) == "method not found" else -32000, "message": str(e)}})
+    for th in inflight:
+        th.join()
     return 0
 
 
@@ -1437,7 +1522,7 @@ def cmd_status():
 
 
 CLAUDE_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Notification", "SubagentStart", "SubagentStop", "Stop", "SessionEnd"]
-CODEX_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "Stop"]
+CODEX_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "Stop", "SessionEnd"]
 MARK = "joebro"
 
 
@@ -1487,6 +1572,7 @@ def _merge_agy(path, remove=False):
             "PreToolUse": [{"matcher": "*", "hooks": [handler]}],
             "PostToolUse": [{"matcher": "*", "hooks": [handler]}],
             "Stop": [handler],
+            "SessionEnd": [handler],
         }
     tmp = path + ".tmp-joebro"
     with open(tmp, "w") as f:
